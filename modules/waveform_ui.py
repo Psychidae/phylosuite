@@ -1,0 +1,188 @@
+# modules/waveform_ui.py
+import streamlit as st
+import pandas as pd
+from modules.constants import IUPAC_CODES, GENETIC_CODES
+from modules.bio_logic import (
+    parse_ab1, trim_sequence, align_pair, get_rev_comp, 
+    calculate_initial_consensus, process_contig_group
+)
+from modules.file_processing import create_grouping_dataframe
+from modules.visualization import create_main_figure
+
+def app_waveform_main():
+    st.header("📈 Waveform Validator Pro")
+
+    with st.sidebar:
+        st.markdown("### ⚙️ Settings")
+        with st.expander("Analysis Parameters", expanded=False):
+            qt = st.slider("Quality Threshold", 0, 60, 20, key="wf_qt")
+            at = st.checkbox("Auto Trim Ends", value=True, key="wf_at")
+            cname = st.selectbox("Genetic Code", list(GENETIC_CODES.keys()), key="wf_code")
+            tid = GENETIC_CODES[cname]
+
+        with st.expander("Visual Options", expanded=False):
+            orf = st.checkbox("Show ORF Map", value=False, key="wf_orf")
+            trans = st.checkbox("Show Translation", value=True, key="wf_trans")
+
+    if "all_contigs" not in st.session_state: st.session_state.all_contigs = {}
+    if "wf_groups" not in st.session_state: st.session_state.wf_groups = None
+    if "wf_curr" not in st.session_state: st.session_state.wf_curr = None
+    if "wf_pos" not in st.session_state: st.session_state.wf_pos = 0
+    if "wf_zoom" not in st.session_state: st.session_state.wf_zoom = 300
+    if "wf_last" not in st.session_state: st.session_state.wf_last = []
+    if "wf_sel_tr" not in st.session_state: st.session_state.wf_sel_tr = []
+
+    up = st.file_uploader("AB1 Files", type=["ab1"], accept_multiple_files=True, key="wf_up")
+
+    if up:
+        if up != st.session_state.wf_last:
+            st.session_state.wf_last = up
+            st.session_state.all_contigs = {}
+            df = create_grouping_dataframe(up)
+            df.insert(0, "Include", True)
+            st.session_state.wf_groups = df
+
+        if st.session_state.wf_groups is not None:
+            with st.expander("📂 Groups", expanded=not bool(st.session_state.all_contigs)):
+                edf = st.data_editor(st.session_state.wf_groups, hide_index=True, use_container_width=True)
+                if st.button("🚀 Analyze", key="wf_go", type="primary", use_container_width=True):
+                    st.session_state.wf_groups = edf
+                    groups = edf[edf["Include"]==True].groupby("Group")
+                    res = {}
+                    
+                    with st.status("Analyzing Waveforms...", expanded=True) as status:
+                        tot = len(groups)
+                        for i, (gn, gd) in enumerate(groups):
+                            status.write(f"Processing group: **{gn}** ({i+1}/{tot})")
+                            tfs = [f for f in up if f.name in set(gd["Filename"])]
+                            if tfs:
+                                r = process_contig_group(tfs, at, qt)
+                                if r: res[gn] = r
+                        status.update(label="Analysis Complete!", state="complete", expanded=False)
+                    
+                    st.session_state.all_contigs = res
+                    if res:
+                        st.session_state.wf_curr = list(res.keys())[0]
+                        st.session_state.wf_pos = 0
+                        st.session_state.wf_sel_tr = [t["name"] for t in res[st.session_state.wf_curr]["results"]]
+                    st.rerun()
+
+    if st.session_state.all_contigs:
+        st.divider()
+        snames = list(st.session_state.all_contigs.keys())
+        if st.session_state.wf_curr not in snames: st.session_state.wf_curr = snames[0]
+        
+        sel = st.selectbox("Sample", snames, index=snames.index(st.session_state.wf_curr), key="wf_s_sel")
+        if sel != st.session_state.wf_curr:
+            st.session_state.wf_curr = sel
+            st.session_state.wf_pos = 0
+            st.session_state.wf_sel_tr = [t["name"] for t in st.session_state.all_contigs[sel]["results"]]
+            st.rerun()
+
+        data = st.session_state.all_contigs[sel]
+        results = data["results"]
+        
+        with st.expander("👁 View Tracks", expanded=False):
+            sel_tr = st.multiselect("Tracks", [r["name"] for r in results], default=st.session_state.wf_sel_tr, key="wf_t_sel")
+        
+        if sel_tr != st.session_state.wf_sel_tr:
+            st.session_state.wf_sel_tr = sel_tr
+            vis = [r for r in results if r["name"] in sel_tr]
+            if vis:
+                from modules.bio_logic import calculate_initial_consensus
+                rl = len(results[0]["display"]["sequence"])
+                st.session_state.all_contigs[sel]["consensus"] = calculate_initial_consensus(vis, ref_length=rl)
+            st.rerun()
+
+        cons_data = data["consensus"]
+        rlen = len(cons_data)
+        vis_res = [r for r in results if r["name"] in st.session_state.wf_sel_tr]
+        align_ref = results[0]
+        max_zoom = max(1000, len(align_ref["display"]["trace"]["A"])//2 + 500)
+
+        mms = []
+        for i in range(rlen):
+            cb = cons_data[i]["base"].upper()
+            diff = False
+            for t in vis_res:
+                loc = i - t["offset"]
+                if 0 <= loc < len(t["display"]["sequence"]):
+                    b = t["display"]["sequence"][loc].upper()
+                    if b not in ['N','-'] and b != cb: diff = True; break
+            if diff: mms.append(i)
+
+        st.markdown(f"### {sel}")
+        c1, c2, c3 = st.columns([1,2,1])
+        tpos = max(0, min(rlen-1, st.session_state.wf_pos))
+        cbase = cons_data[tpos]["base"]
+
+        def f_next(c, d):
+            if not mms: return c
+            if d == "n":
+                cand = [m for m in mms if m > c]
+                return cand[0] if cand else mms[0]
+            cand = [m for m in mms if m < c]
+            return cand[-1] if cand else mms[-1]
+
+        def on_jump(): 
+            if st.session_state.wf_j is not None: st.session_state.wf_pos = st.session_state.wf_j
+
+        with c1:
+            if mms: st.selectbox("Jump", mms, format_func=lambda x:f"Pos {x+1}", key="wf_j", index=None, on_change=on_jump)
+            else: st.success("No Mismatches")
+            cp, cn = st.columns(2)
+            if cp.button("◀"): st.session_state.wf_pos = f_next(tpos, "p"); st.rerun()
+            if cn.button("▶"): st.session_state.wf_pos = f_next(tpos, "n"); st.rerun()
+
+        with c2:
+            st.write(f"Pos: **{tpos+1}** | **{cbase}**")
+            if "wf_auto" not in st.session_state: st.session_state.wf_auto = True
+            def on_k():
+                v = st.session_state.wf_k.upper()
+                if v in IUPAC_CODES:
+                    st.session_state.all_contigs[sel]["consensus"][tpos]["base"] = v.lower()
+                    st.session_state.wf_k = ""
+                    if st.session_state.wf_auto:
+                        np = f_next(tpos, "n")
+                        st.session_state.wf_pos = np if np != tpos else min(rlen-1, tpos+1)
+            c_in, c_ch = st.columns([2,1])
+            with c_in: st.text_input("Key", max_chars=1, key="wf_k", on_change=on_k)
+            with c_ch: st.checkbox("Auto", key="wf_auto")
+
+        with c3:
+            def do_ed(b):
+                st.session_state.all_contigs[sel]["consensus"][tpos]["base"] = b.lower()
+                if st.session_state.wf_auto:
+                    np = f_next(tpos, "n")
+                    st.session_state.wf_pos = np if np != tpos else min(rlen-1, tpos+1)
+                st.rerun()
+            with st.expander("🎨 Palette", expanded=True):
+                st.caption("Click to edit base at current position")
+                c_p1 = st.columns(5)
+                for i,b in enumerate(['A','T','G','C','N']): 
+                    if c_p1[i].button(b, key=f"p1{i}", use_container_width=True): do_ed(b)
+                st.divider()
+                c_p2 = st.columns(6)
+                for i,b in enumerate(['R','Y','K','M','S','W']): 
+                    if c_p2[i].button(b, key=f"p2{i}", use_container_width=True): do_ed(b)
+
+        fig = create_main_figure(vis_res, align_ref, cons_data, mms, tpos, st.session_state.wf_zoom, orf, trans, tid, qt)
+        ev = st.plotly_chart(fig, use_container_width=True, on_select="rerun", selection_mode="points", config={'scrollZoom':True})
+        if ev and ev["selection"]["points"]:
+            cx = int(round(ev["selection"]["points"][0]["x"]))
+            rt = align_ref["display"]
+            if rt["peak_locations"]:
+                dst = [abs(p-cx) for p in rt["peak_locations"]]
+                nr = dst.index(min(dst))
+                if nr != st.session_state.wf_pos: st.session_state.wf_pos = nr; st.rerun()
+
+        st.divider()
+        cd, cn = st.columns([1, 2])
+        with cd:
+            seq = "".join([d["base"] for d in cons_data]).replace("-","")
+            st.download_button("Save", f">{sel}\n{seq}", "cons.fasta", type="primary")
+        with cn:
+            st.session_state.wf_pos = st.slider("P", 0, rlen-1, st.session_state.wf_pos)
+            st.session_state.wf_zoom = st.slider("Z", 50, max_zoom, st.session_state.wf_zoom)
+
+    else: st.info("Upload .ab1 files")
